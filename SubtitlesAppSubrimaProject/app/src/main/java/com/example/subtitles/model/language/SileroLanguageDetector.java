@@ -48,7 +48,7 @@ import ai.onnxruntime.OrtSession.Result;
  *
  * Thread-safe:
  * - Audio buffer operations guarded by {@code bufferLock}
- * - Language state guarded by {@code langLock}
+ * - Candidate state guarded by the buffer lock; inference runs on a dedicated worker.
  */
 public class SileroLanguageDetector implements AutoCloseable {
     private static final String TAG = "SileroLangDetector";
@@ -63,28 +63,22 @@ public class SileroLanguageDetector implements AutoCloseable {
     private final OrtEnvironment env;
     private final OrtSession session;
 
-    /** Lock guarding language state */
-    private final Object langLock = new Object();
-
-    /** Sliding window configuration (milliseconds) */
     private static final int WINDOW_MS = 10000;
     private static final int STRIDE_MS = 4000;
-    /** Derived window sizes in samples */
+    private static final float SILENCE_THRESHOLD = 1e-3f;
     private final int windowSamples;
     private final int strideSamples;
-    /** Circular audio buffer */
     private final float[] circularBuffer;
-    private int writePos = 0;
-    private long samplesSinceLastDetect = 0;
-    /** Lock guarding buffer access */
+    private int writePos;
+    private long samplesSinceLastDetect;
     private final Object bufferLock = new Object();
+    private final LanguageCandidateTracker tracker = new LanguageCandidateTracker(0.4f, 2);
+    private final java.util.concurrent.ExecutorService inferenceExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean inferenceRunning;
+    private boolean closed;
+    private long generation;
 
-    /** Candidate stabilization */
-    private String lastCandidateLang = null;
-    private int candidateCount = 0;
-
-    /** Silence detection threshold (RMS) */
-    private static final float SILENCE_THRESHOLD = 1e-3f;
     /** Mapping from model index -> language code (e.g. "en") */
     private final Map<Integer,String> indexToCode;
     /** Mapping from language code -> human readable name */
@@ -142,35 +136,54 @@ public class SileroLanguageDetector implements AutoCloseable {
     }
 
     /**
-     * Feeds normalized PCM samples and triggers detection when stride is reached.
-     *
-     * @param pcmFloats  Audio samples in range [-1,1]
-     * @param currentLang Current language code
-     * @return Possibly updated language code
+     * Capture thread only appends PCM and schedules at most one inference.
+     * Audio continues flowing into Vosk even while the classifier is running.
      */
-    public String acceptChunk(float[] pcmFloats, String currentLang) {
+    public void acceptChunk(float[] pcmFloats, java.util.function.Consumer<String> callback) {
         synchronized (bufferLock) {
-            // Write samples into circular buffer
+            if (closed) return;
             for (float sample : pcmFloats) {
                 circularBuffer[writePos++] = sample;
                 if (writePos >= windowSamples) writePos = 0;
             }
             samplesSinceLastDetect += pcmFloats.length;
-            // Run detection every stride
-            if (samplesSinceLastDetect >= strideSamples) {
-                samplesSinceLastDetect = 0;
+            if (inferenceRunning || samplesSinceLastDetect < strideSamples) return;
 
-                // Reconstruct window in chronological order
-                float[] window = new float[windowSamples];
-                int tailLen = windowSamples - writePos;
-                System.arraycopy(circularBuffer, writePos, window, 0, tailLen);
-                System.arraycopy(circularBuffer, 0, window, tailLen, writePos);
-
-                currentLang = runDetectOnce(window, currentLang);
-            }
-            return currentLang;
+            samplesSinceLastDetect = 0;
+            float[] window = new float[windowSamples];
+            int tailLen = windowSamples - writePos;
+            System.arraycopy(circularBuffer, writePos, window, 0, tailLen);
+            System.arraycopy(circularBuffer, 0, window, tailLen, writePos);
+            final long token = generation;
+            inferenceRunning = true;
+            inferenceExecutor.execute(() -> {
+                String confirmed = "";
+                Prediction prediction = null;
+                try {
+                    if (!isSilent(window)) prediction = runDetectOnce(window);
+                } finally {
+                    synchronized (bufferLock) {
+                        inferenceRunning = false;
+                        if (!closed && token == generation) {
+                            confirmed = tracker.observe(prediction == null ? null : prediction.language,
+                                    prediction == null ? 0f : prediction.confidence);
+                        }
+                    }
+                }
+                if (!confirmed.isEmpty()) callback.accept(confirmed);
+            });
         }
     }
+
+    private static final class Prediction {
+        final String language;
+        final float confidence;
+        Prediction(String language, float confidence) {
+            this.language = language;
+            this.confidence = confidence;
+        }
+    }
+
     /**
      * Computes softmax probability for the winning logit.
      */
@@ -186,70 +199,28 @@ public class SileroLanguageDetector implements AutoCloseable {
 
 
 
-    /**
-     * Runs a single ONNX inference and applies stabilization logic.
-     */
-    private String runDetectOnce(float[] buffer, String currentLang) {
-        Log.i(TAG, "runDetectOnce: invoking ONNX on buffer len=" + buffer.length);
-        String detected;
+    private Prediction runDetectOnce(float[] buffer) {
         try (OnnxTensor input = OnnxTensor.createTensor(env, FloatBuffer.wrap(buffer),
                 new long[]{1, buffer.length});
              Result result = session.run(Collections.singletonMap("input", input))) {
             float[][] logits = (float[][]) result.get(0).getValue();
+            if (logits.length == 0 || logits[0].length == 0) return null;
             int index = argmax(logits[0]);
-            Log.i(TAG, "runDetectOnce: argmax=" + index);
-            detected = indexToCode.get(index);
-            Log.i(TAG, "runDetectOnce: mapped index to code=" + detected);
-            if (detected == null) {
-                // out of range or unmapped index → reset candidate logic
-                Log.e(TAG, "lang is NULL");
-                synchronized(langLock) { candidateCount = 0; }
-                return currentLang;
-            }
-
-            float confidence = softmaxConfidence(logits[0], index);
-            if (confidence < 0.4f) {
-                Log.d(TAG, "Low confidence: " + confidence + " for " + detected);
-                synchronized (langLock) {
-                    candidateCount = 0; // reset if out of bounds
-                }
-                return currentLang;
-            }
-
+            String language = indexToCode.get(index);
+            if (language == null) return null;
+            return new Prediction(language, softmaxConfidence(logits[0], index));
         } catch (Exception e) {
-            Log.w(TAG, "Detection failed, keeping " + currentLang, e);
-            synchronized (langLock) {
-                candidateCount = 0; // reset if out of bounds
-            }
-            return currentLang;
+            Log.w(TAG, "Language inference failed", e);
+            return null;
         }
-        // Stabilization logic
-        synchronized (langLock) {
-            if (detected.equals(lastCandidateLang)) {
-                candidateCount++;
-            } else {
-                lastCandidateLang = detected;
-                candidateCount = 1;
-            }
-            if (candidateCount >= 2 && !currentLang.equals(detected)) {
-                Log.i(TAG, "Language switched: " + currentLang + " -> " + detected);
-                candidateCount = 0; // reset after switch
-                lastCandidateLang = null; // reset candidate
-                currentLang = detected;
-            }
-        }
-        return currentLang;
     }
 
-    /**
-     * RMS-based silence detection over current buffer.
-     */
-    private boolean isSilent() {
+    private boolean isSilent(float[] window) {
         double sumSq = 0;
-        for (float v : circularBuffer) sumSq += v * v;
-        double rms = Math.sqrt(sumSq / circularBuffer.length);
-        return rms < SILENCE_THRESHOLD;
+        for (float sample : window) sumSq += sample * sample;
+        return Math.sqrt(sumSq / window.length) < SILENCE_THRESHOLD;
     }
+
     /**
      * Returns index of maximum element.
      */
@@ -264,14 +235,14 @@ public class SileroLanguageDetector implements AutoCloseable {
      */
     public void stop() {
         synchronized (bufferLock) {
+            ++generation;
             Arrays.fill(circularBuffer, 0f);
+            writePos = 0;
             samplesSinceLastDetect = 0;
-        }
-        synchronized (langLock) {
-            candidateCount = 0;
-            lastCandidateLang = null;
+            tracker.reset();
         }
     }
+
     /**
      * Converts language code to human-readable name.
      */
@@ -279,9 +250,7 @@ public class SileroLanguageDetector implements AutoCloseable {
         if(currentLang==null || currentLang.isEmpty() || !codeToName.containsKey(currentLang)) {
             return "";
         }
-        synchronized (langLock) {
-            return codeToName.get(currentLang);
-        }
+        return codeToName.get(currentLang);
     }
 
     /**
@@ -290,13 +259,18 @@ public class SileroLanguageDetector implements AutoCloseable {
     @Override
     public void close() {
         synchronized (bufferLock) {
-            stop();
-            try {
-                session.close();
-            } catch (OrtException e) {
-                Log.w(TAG, "Error closing session", e);
-            }
+            if (closed) return;
+            closed = true;
+            ++generation;
+            // Close only after any existing ONNX call returns. The environment is shared.
+            inferenceExecutor.execute(() -> {
+                try {
+                    session.close();
+                } catch (OrtException e) {
+                    Log.w(TAG, "Error closing session", e);
+                }
+            });
+            inferenceExecutor.shutdown();
         }
-        env.close();
     }
 }

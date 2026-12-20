@@ -41,9 +41,16 @@ public final class CaptionDiagnostics {
         private final Timing recognition = new Timing();
         private final Timing translation = new Timing();
         private final Timing overlay = new Timing();
+        private String detectedLanguage = "not confirmed";
+        private String activeLanguage = "not confirmed";
+        private String languageStatus = "starting";
         private String latestSource = "";
         private String latestTranslationInput = "";
         private String latestTranslation = "";
+
+        public synchronized void detectedLanguage(String language) { detectedLanguage = tail(language); }
+        public synchronized void activeLanguage(String language) { activeLanguage = tail(language); languageStatus = "ready"; }
+        public synchronized void languageStatus(String status) { languageStatus = tail(status); }
 
         public synchronized void captured(int samples) {
             capturedChunks++;
@@ -103,6 +110,8 @@ public final class CaptionDiagnostics {
             long elapsed = durationMs < 0 ? elapsedMs(startNanos) : durationMs;
             return String.format(Locale.US,
                     "Session: %s (%d s)\n" +
+                    "Detected language: %s; ready language: %s\n" +
+                    "Language status: %s\n" +
                     "Captured: %d chunks / %d ms audio\n" +
                     "Queue overflow: %d chunks / %d ms audio lost\n" +
                     "Recognizer unavailable: %d chunks / %d ms audio\n" +
@@ -116,6 +125,7 @@ public final class CaptionDiagnostics {
                     "Overlay scheduling (all text updates): %s\n\n" +
                     "Latest source:\n%s\n\nLast translation input:\n%s\n\nLast translation result:\n%s",
                     durationMs < 0 ? "running" : "stopped", elapsed / 1000,
+                    detectedLanguage, activeLanguage, languageStatus,
                     capturedChunks, audioMs(capturedSamples), queueDrops, audioMs(droppedSamples),
                     unavailableChunks, audioMs(unavailableSamples), recognizedChunks,
                     captureToDequeue.describe(), recognition.describe(), transcriptUpdates,

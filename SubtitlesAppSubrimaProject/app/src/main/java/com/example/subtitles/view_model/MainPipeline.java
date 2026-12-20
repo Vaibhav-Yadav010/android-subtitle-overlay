@@ -47,6 +47,10 @@ public class MainPipeline {
     private boolean subtitlesServiceReady = false;
     private boolean translatorNeedsResume = false;
     private CaptionDiagnostics.Session diagnostics;
+    private long languageEpoch;
+    private boolean modelReadyForCaption = false;
+    private boolean translationPairConfigured = false;
+    private String initialLanguageStatus = "";
 
     private String pendingTranslationSentence = "";
     private String pendingTranslationText = "";
@@ -107,6 +111,7 @@ public class MainPipeline {
         this.transcriber.setListener(new transcriptManager.Listener() {
             @Override
             public void onTranscriptionUpdate(String lastSourceSentence, String fullText) {
+                if (!started.get() || !modelReadyForCaption) return;
                 handler.removeCallbacks(resetRunnable);
                 transcript.setLength(0);
                 transcript.append(fullText);
@@ -121,7 +126,11 @@ public class MainPipeline {
                     pendingTranslationText = "";
                     pendingTranslationRaw = "";
                     if (subtitlesServiceReady) SubtitleOverlayService.updateText("");
-                } else if (translator != null && !srcLang.equals(subtitleLang)) {
+                } else if (!srcLang.equals(subtitleLang)) {
+                    if (translator == null || !translationPairConfigured) {
+                        showOverlayStatus("Translation unavailable");
+                        return;
+                    }
                     String rawDisplayText = trimToLastNUnits(fullText, srcLang, MAX_SUBTITLES_WORDS);
                     pendingTranslationSentence = lastSourceSentence;
                     pendingTranslationText = fullText;
@@ -152,59 +161,62 @@ public class MainPipeline {
 
             @Override
             public void onError(Exception e) {
-                notifyError(e == null ? "Unknown transcription error" : e.getMessage());
+                String message = e == null ? "Unknown transcription error" : e.getMessage();
+                if (diagnostics != null) diagnostics.languageStatus(message);
+                notifyError(message);
             }
 
             @Override
             public void onModelTranscriptChange(String newLang) {
-                if (!newLang.isEmpty() && !newLang.equals(srcLang)) {
-                    srcLang = newLang;
-                    Log.i(TAG, "Vosk source language changed to " + newLang);
+                if (!started.get() || newLang == null || newLang.isEmpty()) return;
+                invalidateSubtitleWork();
+                srcLang = newLang;
+                modelReadyForCaption = true;
+                if (diagnostics != null) diagnostics.activeLanguage(newLang);
+                translationPairConfigured = srcLang.equals(subtitleLang);
+                if (translationPairConfigured) {
+                    showOverlayStatus("Language ready: " + newLang);
+                } else {
                     showOverlayStatus("Preparing translation…");
-                    if (!setLanguage(subtitleLang)) {
-                        notifyError("Unable to initialize translation for source language: " + newLang);
+                    translationPairConfigured = setLanguage(subtitleLang);
+                    if (!translationPairConfigured) {
+                        showOverlayStatus("Translation unavailable: " + srcLang + " → " + subtitleLang);
                     }
                 }
             }
 
             @Override
             public void onLanguageDetected(String lang) {
-                if (listener != null) {
-                    listener.onLanguageDetected("Language: " + lang + " : " + lang + "(X)");
-                }
-
-                // IMPORTANT: Silero detects the language before Vosk finishes
-                // downloading/loading the new Vosk model. Start the ML Kit model
-                // download immediately so the two slow operations overlap.
-                if (started.get() && "auto".equals(sourceLang) && lang != null && !lang.isEmpty()) {
-                    String detectedLang = mapGoogleLanguage(lang);
-                    if (!detectedLang.isEmpty() && !detectedLang.equals(srcLang)) {
-                        srcLang = detectedLang;
-                        if (!srcLang.equals(subtitleLang) && translator != null) {
-                            showOverlayStatus("Preparing translation…");
-                            if (!setLanguage(subtitleLang)) {
-                                notifyError("Unable to initialize translation " + srcLang + " -> " + subtitleLang);
-                            }
-                        }
-                    }
-                }
+                if (!started.get()) return;
+                if (diagnostics != null) diagnostics.detectedLanguage(lang);
+                if (listener != null) listener.onLanguageDetected(lang);
             }
 
             @Override
             public void onLanguageChange(String lang) {
-                if (listener != null) listener.onLanguageDetected("Language: " + lang + " : " + lang + "(V)");
+                onLanguageStatus("Loading speech model: " + lang);
+            }
+
+            @Override
+            public void onLanguageStatus(String status) {
+                if (!started.get()) return;
+                modelReadyForCaption = false;
+                invalidateSubtitleWork();
+                initialLanguageStatus = status;
+                if (diagnostics != null) diagnostics.languageStatus(status);
+                showOverlayStatus(status);
             }
         });
     }
 
-    private String mapGoogleLanguage(String lang) {
-        if (lang == null || lang.trim().isEmpty()) return "";
-        String normalized = lang.trim();
-        if (googleLangMap != null && googleLangMap.has(normalized)) {
-            String mapped = googleLangMap.optString(normalized, normalized);
-            if (mapped != null && !mapped.trim().isEmpty()) return mapped.trim();
-        }
-        return normalized;
+    private void invalidateSubtitleWork() {
+        ++languageEpoch;
+        handler.removeCallbacks(resetRunnable);
+        handler.removeCallbacks(translationRetryRunnable);
+        pendingTranslationSentence = "";
+        pendingTranslationText = "";
+        pendingTranslationRaw = "";
+        translationRetryCount = 0;
     }
 
     private void showOverlayStatus(String status) {
@@ -214,11 +226,11 @@ public class MainPipeline {
     }
 
     private void translatePendingText() {
-        if (!started.get() || translator == null || pendingTranslationText.isEmpty() || !translator.isReady()) return;
+        if (!started.get() || !modelReadyForCaption || !translationPairConfigured || translator == null || pendingTranslationText.isEmpty() || !translator.isReady()) return;
 
         final String lastSourceSentence = pendingTranslationSentence;
         final String fullText = pendingTranslationText;
-        final String rawDisplayText = pendingTranslationRaw;
+        final long requestEpoch = languageEpoch;
         pendingTranslationSentence = "";
         pendingTranslationText = "";
         pendingTranslationRaw = "";
@@ -233,10 +245,12 @@ public class MainPipeline {
             translator.translate("", translationInput, new MlKitTranslator.TranslationCallback() {
                 @Override
                 public void onResult(String fullTranslated, String translated) {
-                    if (!started.get()) return;
-                    String displayText = translated == null || translated.isEmpty()
-                            ? rawDisplayText
-                            : trimToLastNUnits(translated, subtitleLang, MAX_SUBTITLES_WORDS);
+                    if (!started.get() || requestEpoch != languageEpoch || !modelReadyForCaption) return;
+                    if (translated == null || translated.trim().isEmpty()) {
+                        showOverlayStatus("Translation returned no text");
+                        return;
+                    }
+                    String displayText = trimToLastNUnits(translated, subtitleLang, MAX_SUBTITLES_WORDS);
                     if (!displayText.isEmpty() && subtitlesServiceReady) {
                         SubtitleOverlayService.updateText(displayText);
                     }
@@ -246,7 +260,7 @@ public class MainPipeline {
 
                 @Override
                 public void onError(MlKitTranslator.TranslationException e) {
-                    if (!started.get()) return;
+                    if (!started.get() || requestEpoch != languageEpoch || !modelReadyForCaption) return;
                     Log.e(TAG, "Translation error", e);
                     showOverlayStatus("Translation unavailable — retrying…");
                     if (listener != null) listener.onTransltionUpdate("Translation failed; retrying");
@@ -285,19 +299,20 @@ public class MainPipeline {
         String selectedSource = prefs.getString("pref_source_lang", "auto");
         String selectedTarget = prefs.getString("pref_subtitle_lang", "en");
 
-        boolean sourceChanged = false;
-        if (!"auto".equals(selectedSource) && !selectedSource.equals(srcLang)) {
-            srcLang = selectedSource;
-            sourceChanged = true;
-        }
-        sourceLang = selectedSource;
+        boolean sourceChanged = !sourceLang.equals(selectedSource);
         boolean targetChanged = !subtitleLang.equals(selectedTarget);
+        if (sourceChanged || targetChanged) invalidateSubtitleWork();
+        if (sourceChanged) modelReadyForCaption = false;
+        sourceLang = selectedSource;
+        subtitleLang = selectedTarget;
 
         boolean translatorReconfigured = false;
-        if ((sourceChanged || targetChanged) && translator != null) {
-            translatorReconfigured = setLanguage(selectedTarget);
-            if (!translatorReconfigured) {
-                notifyError("Unable to initialize translation " + srcLang + " -> " + selectedTarget);
+        if (targetChanged && modelReadyForCaption) {
+            translationPairConfigured = srcLang.equals(subtitleLang);
+            if (!translationPairConfigured) {
+                translatorReconfigured = setLanguage(subtitleLang);
+                translationPairConfigured = translatorReconfigured;
+                if (!translationPairConfigured) showOverlayStatus("Translation unavailable");
             }
         }
         if (translatorReconfigured) translatorNeedsResume = false;
@@ -321,7 +336,10 @@ public class MainPipeline {
             return false;
         }
         started.set(true);
+        modelReadyForCaption = false;
+        invalidateSubtitleWork();
         diagnostics = CaptionDiagnostics.begin();
+        initialLanguageStatus = "";
         boolean translatorReconfigured = false;
         try {
             translatorReconfigured = setParmeters();
@@ -353,9 +371,9 @@ public class MainPipeline {
             subtitlesServiceReady = true;
             SubtitleOverlayService.showOverlay();
 
-            if (!srcLang.equals(subtitleLang) || "auto".equals(sourceLang)) {
-                showOverlayStatus("auto".equals(sourceLang) ? "Detecting language…" : "Preparing translation…");
-            }
+            showOverlayStatus(initialLanguageStatus.isEmpty()
+                    ? ("auto".equals(sourceLang) ? "Detecting language…" : "Loading speech model: " + sourceLang)
+                    : initialLanguageStatus);
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Pipeline start failed", e);
@@ -371,8 +389,9 @@ public class MainPipeline {
 
     public synchronized void stop() {
         if (!started.get()) return;
-        handler.removeCallbacks(resetRunnable);
-        handler.removeCallbacks(translationRetryRunnable);
+        started.set(false);
+        modelReadyForCaption = false;
+        invalidateSubtitleWork();
         pendingTranslationSentence = "";
         pendingTranslationText = "";
         pendingTranslationRaw = "";
@@ -383,7 +402,6 @@ public class MainPipeline {
         if (translator != null) translator.pause();
         translatorNeedsResume = true;
         if (srcLang.isEmpty()) srcLang = "en";
-        started.set(false);
         if (diagnostics != null) diagnostics.finish();
     }
 

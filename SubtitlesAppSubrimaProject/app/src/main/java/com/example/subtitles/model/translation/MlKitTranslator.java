@@ -61,7 +61,7 @@ public class MlKitTranslator implements AutoCloseable {
 
     // Keep only the newest transcription update while one ML Kit request is running.
     private final Object translationQueueLock = new Object();
-    private boolean translationInFlight = false;
+    private PendingTranslation activeTranslation;
     private PendingTranslation pendingTranslation;
 
     private static final class PendingTranslation {
@@ -153,7 +153,8 @@ public class MlKitTranslator implements AutoCloseable {
         lock.lock();
         try {
             final int generation = modelGeneration.incrementAndGet();
-            requestCounter.incrementAndGet(); // Cancel any in-flight translations
+            requestCounter.incrementAndGet(); // Invalidate callbacks for the previous model
+            invalidateTranslationQueue();
             directReady = interReady = finalReady = false;
             useIntermediate = false;
 
@@ -313,12 +314,12 @@ public class MlKitTranslator implements AutoCloseable {
                 someLangChange = true;
             }
 
-            if (someLangChange) {
+            if (someLangChange || (directTranslator == null && interTranslator == null)) {
                 // Rebuild models for new languages
                 initModelsWithCallback();
             }
 
-            return someLangChange;
+            return true; // The requested pair is valid, even if it was already configured.
         } catch (Exception e) {
             Log.e(TAG, "Error setting languages", e);
             return false;
@@ -344,105 +345,98 @@ public class MlKitTranslator implements AutoCloseable {
                 pendingTranslation.diagnostics.translationReplaced();
             }
             pendingTranslation = new PendingTranslation(lastSourceSentence, text, callback);
-            if (translationInFlight) {
-                return;
-            }
-            translationInFlight = true;
         }
 
         startNextTranslation();
     }
 
     private void startNextTranslation() {
-        final PendingTranslation request;
-        synchronized (translationQueueLock) {
-            request = pendingTranslation;
-            pendingTranslation = null;
-            if (request == null) {
-                translationInFlight = false;
-                return;
-            }
-        }
-
-        final int myId = requestCounter.incrementAndGet();
+        lock.lock();
         try {
-            if (!isReady()) {
-                request.onError(new TranslationException.NotReady());
-                finishTranslation();
-                return;
+            final PendingTranslation request;
+            synchronized (translationQueueLock) {
+                if (activeTranslation != null || pendingTranslation == null) return;
+                request = pendingTranslation;
+                pendingTranslation = null;
+                activeTranslation = request;
             }
+            final int myId = requestCounter.incrementAndGet();
+            try {
+                if (!isReady()) {
+                    deliverError(request, myId, new TranslationException.NotReady());
+                    return;
+                }
 
-            Log.d(TAG, "*************************************************************************************");
-            Log.d(TAG, "lastSourceSentence: " + request.lastSourceSentence);
-            Log.d(TAG, "text: " + request.text);
-
-            String input = request.text.trim();
-
-            Log.d(TAG, "input: " + input);
-
-            if (!useIntermediate) {
-                directTranslator.translate(input)
-                        .addOnSuccessListener(res -> {
-                            if (requestCounter.get() == myId) {
-                                request.onResult(res, res);
-                            }
-                            finishTranslation();
-                        })
-                        .addOnFailureListener(e -> {
-                            if (requestCounter.get() == myId) {
-                                request.onError(new TranslationException.ServiceError(e));
-                            }
-                            finishTranslation();
-                        });
-            } else {
-                interTranslator.translate(input)
-                        .addOnSuccessListener(interRes -> {
-                            if (requestCounter.get() != myId) {
-                                finishTranslation();
-                                return;
-                            }
-
-                            if (TranslateLanguage.ENGLISH.equals(safeLanguage(targetLang))) {
-                                request.onResult(interRes, interRes);
-                                finishTranslation();
-                            } else {
-                                directTranslator.translate(interRes)
-                                        .addOnSuccessListener(finalRes -> {
-                                            if (requestCounter.get() == myId) {
-                                                request.onResult(finalRes, finalRes);
-                                            }
-                                            finishTranslation();
-                                        })
-                                        .addOnFailureListener(e2 -> {
-                                            if (requestCounter.get() == myId) {
-                                                request.onError(new TranslationException.ServiceError(e2));
-                                            }
-                                            finishTranslation();
-                                        });
-                            }
-                        })
-                        .addOnFailureListener(e -> {
-                            if (requestCounter.get() == myId) {
-                                request.onError(new TranslationException.ServiceError(e));
-                            }
-                            finishTranslation();
-                        });
+                final String input = request.text.trim();
+                if (!useIntermediate) {
+                    directTranslator.translate(input)
+                            .addOnSuccessListener(res -> deliverResult(request, myId, res))
+                            .addOnFailureListener(e -> deliverError(request, myId, new TranslationException.ServiceError(e)))
+                            .addOnCanceledListener(() -> finishTranslation(request));
+                } else {
+                    final Translator secondStep = directTranslator;
+                    final boolean englishTarget = TranslateLanguage.ENGLISH.equals(safeLanguage(targetLang));
+                    interTranslator.translate(input)
+                            .addOnSuccessListener(interRes -> {
+                                lock.lock();
+                                try {
+                                    if (requestCounter.get() != myId) {
+                                        finishTranslation(request);
+                                    } else if (englishTarget) {
+                                        deliverResult(request, myId, interRes);
+                                    } else {
+                                        secondStep.translate(interRes)
+                                                .addOnSuccessListener(res -> deliverResult(request, myId, res))
+                                                .addOnFailureListener(e -> deliverError(request, myId, new TranslationException.ServiceError(e)))
+                                                .addOnCanceledListener(() -> finishTranslation(request));
+                                    }
+                                } catch (Exception e) {
+                                    deliverError(request, myId, new TranslationException.ServiceError(e));
+                                } finally {
+                                    lock.unlock();
+                                }
+                            })
+                            .addOnFailureListener(e -> deliverError(request, myId, new TranslationException.ServiceError(e)))
+                            .addOnCanceledListener(() -> finishTranslation(request));
+                }
+            } catch (Exception e) {
+                deliverError(request, myId, new TranslationException.ServiceError(e));
             }
-        } catch (Exception ex) {
-            Log.e(TAG, "Unexpected error in translate()", ex);
-            request.onError(new TranslationException.ServiceError(ex));
-            finishTranslation();
+        } finally {
+            lock.unlock();
         }
     }
 
-    private void finishTranslation() {
+    private void deliverResult(PendingTranslation request, int id, String result) {
+        try {
+            if (requestCounter.get() == id) request.onResult(result, result);
+        } finally {
+            finishTranslation(request);
+        }
+    }
+
+    private void deliverError(PendingTranslation request, int id, TranslationException error) {
+        try {
+            if (requestCounter.get() == id) request.onError(error);
+        } finally {
+            finishTranslation(request);
+        }
+    }
+
+    private void finishTranslation(PendingTranslation request) {
         synchronized (translationQueueLock) {
-            if (pendingTranslation == null) {
-                translationInFlight = false;
-                return;
-            }
+            // A callback from a closed language model cannot release a newer model's slot.
+            if (activeTranslation != request) return;
+            activeTranslation = null;
         }
         startNextTranslation();
+    }
+
+    private void invalidateTranslationQueue() {
+        synchronized (translationQueueLock) {
+            pendingTranslation = null;
+            activeTranslation = null;
+        }
     }
 
     // ================================================================
@@ -551,6 +545,7 @@ public class MlKitTranslator implements AutoCloseable {
         try {
             modelGeneration.incrementAndGet();
             requestCounter.incrementAndGet();
+            invalidateTranslationQueue();
             closeTranslators();
             directReady = interReady = finalReady = false;
             Log.d(TAG, "Translator paused");
@@ -562,15 +557,14 @@ public class MlKitTranslator implements AutoCloseable {
     }
     /** Resume translation by reinitializing models asynchronously */
     public void resume(ReadyListener listener) {
-        new Thread(() -> {
-            try {
-                initModelsWithCallback(listener);
-                Log.d(TAG, "Translator resume started");
-            } catch (Exception e) {
-                Log.e(TAG, "Error during resume()", e);
-                listener.onError(e);
-            }
-        }).start();
+        // ML Kit downloads asynchronously; configure on the calling lifecycle thread
+        // so a deferred resume cannot override a subsequent language selection.
+        try {
+            initModelsWithCallback(listener);
+        } catch (Exception e) {
+            Log.e(TAG, "Error during resume()", e);
+            listener.onError(e);
+        }
     }
 
     /** Close translators and release resources */
@@ -580,6 +574,7 @@ public class MlKitTranslator implements AutoCloseable {
         try {
             modelGeneration.incrementAndGet();
             requestCounter.incrementAndGet();
+            invalidateTranslationQueue();
             closeTranslators();
         } catch (Exception e) {
             Log.e(TAG, "Error during close()", e);

@@ -4,6 +4,10 @@ import static android.content.Context.MODE_PRIVATE;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import com.google.mlkit.nl.translate.TranslateLanguage;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -72,12 +76,17 @@ public class transcriptManager {
     private final Dictionary dictionary;
 
     /// Flags and state variables
-    private boolean langInitialized = false;       // whether the initial language detection completed
-    private boolean statusSrcLangDetected = true;  // whether source language is set via auto-detection
-    private String srcLang;                         // current source language code
-    private Listener listener;                      // callback interface for updates/errors
-    private boolean captureStartPending = false;   // waits for Vosk readiness before starting audio capture
-    private boolean languageSwitchPending = false; // explicit source-language switch requested by setParmeters()
+    private final Handler languageHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean statusSrcLangDetected = true;
+    private volatile String srcLang;                // language of the active Vosk model
+    private volatile String configuredSource = "";
+    private volatile String autoConfirmedLang = "";
+    private volatile long languageModeEpoch;
+    private String lastDetectedLanguage = "";
+    private String failedLanguage = "";
+    private long retryAfterMs;
+    private volatile Listener listener;
+    private boolean captureStartPending = false;
 
     /**
      * Whisper-based transcription for large audio windows and optional correction
@@ -130,28 +139,23 @@ public class transcriptManager {
 
                     // Wrap captured audio chunk into TaggedAudioChunk
                     TaggedAudioChunk chunk = new TaggedAudioChunk(Arrays.copyOf(pcm, length), (long) chunckCounter * StreamAudioCapturer.chunkSizeMs);
-                    // Detect language using LID if enabled
-                    if (lidDetector != null && statusSrcLangDetected) {
-                        String detected = lidDetector.acceptChunk(chunk.getFloatAudio(), srcLang);
-                        if (!detected.isEmpty() && (!detected.equals(srcLang) || !langInitialized)) {
-                            langInitialized = true;
-                            //lidConforimLangChang = true;
-                            if (listener != null) {
-                                listener.onLanguageDetected(detected);
-                                checkValidLangBeforeChange(detected);
-                            }
-                            Log.d(TAG, "new lang detected: " + detected);
-                        }
-                    }
-
-                    // Pass audio chunk to Vosk transcription engine
+                    // Never run language inference synchronously before delivering audio to Vosk.
                     transcriber.acceptAudio(chunk);
+                    if (lidDetector != null && statusSrcLangDetected) {
+                        final long epoch = languageModeEpoch;
+                        lidDetector.acceptChunk(chunk.getFloatAudio(), detected ->
+                                languageHandler.post(() -> {
+                                    if (running.get() && statusSrcLangDetected && epoch == languageModeEpoch) {
+                                        handleDetectedLanguage(detected);
+                                    }
+                                }));
+                    }
 
                     // Append to WhisperTranscriber if smart correction enabled
                     if (whisperT != null && whisperCorrection) {
                         whisperT.appendAudio(chunk.getFloatAudio());
-                        chunckCounter += 1;
                     }
+                    chunckCounter += 1;
                 } catch (Exception e) {
                     notifyError("Audio Chunk Error: " + e.getMessage());
                 }
@@ -169,6 +173,9 @@ public class transcriptManager {
         this.transcriber.setListener(new VoskStreamTranscriber.Listener() {
             @Override
             public void onTranscriptionUpdate(String lastSourceSentence, String fullText) {
+                if (!running.get()) return;
+                // Do not pass text from an old or unconfirmed language to translation.
+                if (statusSrcLangDetected ? !srcLang.equals(autoConfirmedLang) : !srcLang.equals(configuredSource)) return;
                 // Apply dictionary-based correction if enabled
                 String sub = fullText;
                 if (whisperCorrection) {
@@ -194,8 +201,11 @@ public class transcriptManager {
 
             @Override
             public void onError(Exception e) {
+                if (!running.get()) return;
                 captureStartPending = false;
                 running.set(false);
+                ++languageModeEpoch;
+                if (lidDetector != null) lidDetector.stop();
                 try {
                     capturer.stop(false);
                 } catch (Exception stopError) {
@@ -206,7 +216,13 @@ public class transcriptManager {
 
             @Override
             public void onModelChange(String newLang, String modelPath) {
-                if (captureStartPending && running.get()) {
+                if (!running.get() || newLang.isEmpty()) return;
+                srcLang = newLang;
+                if (newLang.equals(failedLanguage)) failedLanguage = "";
+                if (listener != null && (statusSrcLangDetected ? newLang.equals(autoConfirmedLang) : newLang.equals(configuredSource))) {
+                    listener.onModelTranscriptChange(newLang);
+                }
+                if (captureStartPending) {
                     captureStartPending = false;
                     boolean started = capturer.start();
                     if (!started) {
@@ -219,9 +235,20 @@ public class transcriptManager {
                     Log.i(TAG, "Audio capture started after Vosk became ready");
                 }
 
-                if (!newLang.isEmpty() && (!newLang.equals(srcLang))) {
-                    srcLang = newLang;
-                    if (listener != null) listener.onModelTranscriptChange(srcLang);
+            }
+
+            @Override
+            public void onModelSwitchFailed(String language, Exception error) {
+                if (!running.get()) return;
+                failedLanguage = language;
+                retryAfterMs = SystemClock.elapsedRealtime() + 15000L;
+                if (captureStartPending) {
+                    captureStartPending = false;
+                    running.set(false);
+                    notifyError("Unable to load speech model " + language + ": " + error.getMessage());
+                } else if (listener != null) {
+                    listener.onLanguageStatus("Could not load speech model: " + language
+                            + (statusSrcLangDetected ? " — will retry" : " — choose a language or restart"));
                 }
             }
         });
@@ -315,32 +342,40 @@ public class transcriptManager {
     /**
      * Validates a newly detected language before switching transcription models.
      */
-    private synchronized void checkValidLangBeforeChange(String newLang) {
-        if (!running.get() || newLang.equals(srcLang)) return;
-
-        Log.d(TAG, "new lang detected: " + newLang);
-        // Map language to Google Translate code
-        if (googleLangMap.has(newLang)) {
-            String googleLang = googleLangMap.optString(newLang, null);
-            Log.d(TAG, "Google Translate language code for '" + newLang + "' is: " + googleLang);
-            newLang = googleLang;
-        } else {
-            Log.w(TAG, "Detected language '" + newLang + "' is not supported by Google Translate, ignoring.");
+    private synchronized void handleDetectedLanguage(String detected) {
+        if (!running.get() || !statusSrcLangDetected || detected == null || detected.isEmpty()) return;
+        String mapped = googleLangMap.optString(detected, detected);
+        boolean changedDetection = !detected.equals(lastDetectedLanguage);
+        lastDetectedLanguage = detected;
+        if (changedDetection && listener != null) listener.onLanguageDetected(detected);
+        if (!LanguageModelManager.getInstance(context).isLanguageSupported(mapped)
+                || !TranslateLanguage.getAllLanguages().contains(mapped)) {
+            if (!autoConfirmedLang.isEmpty() || changedDetection) {
+                autoConfirmedLang = "";
+                transcriber.switchLanguageAsync(srcLang);
+                if (listener != null) listener.onLanguageStatus("Unsupported spoken language: " + detected);
+            }
             return;
         }
-        // Switch transcription model if supported
-        try {
-            if (LanguageModelManager.getInstance(context).isLanguageSupported(newLang)) {
-                if (listener != null) listener.onLanguageChange(newLang);
-                if (whisperCorrection) dictionary.clear();
-                transcriber.switchLanguageAsync(newLang);
-            } else {
-                Log.i(TAG, "problem: it seems that vosk dont support this lang");
-            }
-        } catch (Exception e) {
-            Log.i(TAG, "ERROR: transcript lang change -> checkValidLangBeforeChange");
+
+        boolean changed = !mapped.equals(autoConfirmedLang);
+        autoConfirmedLang = mapped;
+        if (mapped.equals(srcLang)) {
+            // Cancel a different pending switch if the detected language returned to the active model.
+            transcriber.switchLanguageAsync(mapped);
+            if (changed && listener != null) listener.onModelTranscriptChange(mapped);
+            return;
         }
+        if (mapped.equals(failedLanguage) && SystemClock.elapsedRealtime() < retryAfterMs) return;
+        if (changed || mapped.equals(failedLanguage)) {
+            if (listener != null) listener.onLanguageChange(mapped);
+            if (whisperCorrection) dictionary.clear();
+            failedLanguage = "";
+        }
+        // Vosk coalesces duplicate pending requests; a failed request may be retried.
+        transcriber.switchLanguageAsync(mapped);
     }
+
     /**
      * Sets pipeline parameters from SharedPreferences
      */
@@ -352,26 +387,24 @@ public class transcriptManager {
         SharedPreferences prefs = context.getSharedPreferences("subrima_prefs", MODE_PRIVATE);
         String tempSrc = prefs.getString("pref_source_lang", "auto");
         boolean tempCorrectionMode = prefs.getBoolean("pref_smart_correction", false);
-        languageSwitchPending = false;
-        if (tempSrc.equals("auto")) {
-            if (lidDetector != null) {
-                statusSrcLangDetected = true;
-                if (srcLang.isEmpty()) {
-                    srcLang = "en";
-                }
-            } else {
-                notifyError("lid lang detected problem initionlized....");
-                statusSrcLangDetected = false;
-                if (srcLang.isEmpty()) {
-                    srcLang = "en";
-                }
-            }
-        } else {
-            statusSrcLangDetected = false;
+        if (!tempSrc.equals(configuredSource)) {
+            configuredSource = tempSrc;
+            ++languageModeEpoch;
+            autoConfirmedLang = "";
+            lastDetectedLanguage = "";
+            failedLanguage = "";
+            retryAfterMs = 0L;
+            statusSrcLangDetected = "auto".equals(tempSrc);
             if (lidDetector != null) lidDetector.stop();
-            if (!srcLang.equals(tempSrc)) {
-                languageSwitchPending = true;
+            if (statusSrcLangDetected) {
+                if (lidDetector == null && listener != null) listener.onLanguageStatus("Auto detection unavailable — select a source language");
+                else if (listener != null) listener.onLanguageStatus("Detecting language…");
+                // Start with a resident/default model, but suppress its captions until detection confirms it.
+                transcriber.switchLanguageAsync(srcLang.isEmpty() ? "en" : srcLang);
+            } else {
+                if (listener != null) listener.onLanguageChange(tempSrc);
                 transcriber.switchLanguageAsync(tempSrc);
+                if (!captureStartPending && tempSrc.equals(srcLang) && listener != null) listener.onModelTranscriptChange(srcLang);
             }
         }
         // Reset history and counters
@@ -408,22 +441,20 @@ public class transcriptManager {
             return false;
         }
         captureStartPending = true;
+        configuredSource = "";
         setParmeters();
-        if (!languageSwitchPending) {
-            transcriber.switchLanguageAsync(srcLang);
-        }
         return true;
     }
     /**
      * Stops the transcription pipeline
      */
     public synchronized void stop() {
-        if (!running.getAndSet(false)) {
-            return;
-        }
-
+        running.set(false);
+        ++languageModeEpoch;
         captureStartPending = false;
-        languageSwitchPending = false;
+        configuredSource = "";
+        autoConfirmedLang = "";
+        if (lidDetector != null) lidDetector.stop();
         capturer.stop(false);
         transcriber.stop();
         if (srcLang.isEmpty()) {
@@ -488,6 +519,7 @@ public class transcriptManager {
         void onFinalResult(transcriptSegment seg);
         void onLanguageDetected(String lang);
         void onLanguageChange(String lang);
+        void onLanguageStatus(String status);
         void onModelTranscriptChange(String lang);
         void onError(Exception e);
     }

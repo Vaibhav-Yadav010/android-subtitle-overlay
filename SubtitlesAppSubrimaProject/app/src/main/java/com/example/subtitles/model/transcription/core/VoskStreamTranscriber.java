@@ -92,7 +92,7 @@ public class VoskStreamTranscriber {
     private final Object lock = new Object();
 
     /** Generation of the latest language-switch request. */
-    private long languageSwitchGeneration = 0L;
+    private final LanguageSwitchGate switchGate = new LanguageSwitchGate();
 
     /** True after destroy() has begun; prevents stale async work from reviving the instance. */
     private boolean destroyed = false;
@@ -106,7 +106,7 @@ public class VoskStreamTranscriber {
     private Recognizer recognizer;
 
     /** Background worker thread */
-    private Thread workerThread;
+    private volatile Thread workerThread;
 
     /** Current ISO language code */
     private String currentLang = "";
@@ -205,154 +205,75 @@ public class VoskStreamTranscriber {
      * without touching the running pipeline — the old language keeps working.
      */
     private void switchLanguage(String langCode, long generation) {
-        synchronized (this) {
-            if (destroyed || generation != languageSwitchGeneration) {
-                Log.i(TAG, "Ignoring stale language switch before model load: " + langCode);
-                return;
-            }
-        }
-
-        // ── Phase 1: retrieve / download the model from disk ──────────────────
-        // The old-language worker continues transcribing while we download.
-        File modelDir;
+        Model newModel = null;
+        Recognizer newRecognizer = null;
         try {
-            LanguageModelManager mgr = LanguageModelManager.getInstance(context);
-            modelDir = mgr.loadModel(langCode);
+            synchronized (this) {
+                if (destroyed || !switchGate.isCurrent(generation)) return;
+            }
+            File modelDir = LanguageModelManager.getInstance(context).loadModel(langCode);
             if (modelDir == null || !modelDir.isDirectory()) {
-                IllegalStateException e = new IllegalStateException(
-                        "Model directory invalid for lang=" + langCode);
-                Log.e(TAG, e.getMessage());
-                notifyError(e);
-                return;
+                throw new IllegalStateException("Model unavailable for " + langCode);
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Model load failed, cannot switch language to " + langCode, e);
-            notifyError(e);
-            return;
-        }
-
-        synchronized (this) {
-            if (destroyed || generation != languageSwitchGeneration) {
-                Log.i(TAG, "Ignoring stale language switch before model initialization: " + langCode);
-                return;
+            synchronized (this) {
+                if (destroyed || !switchGate.isCurrent(generation)) return;
             }
-        }
-
-        // Quick same-model guard (thread-safe read of modelPath under lock)
-        synchronized (this) {
-            if (modelPath.equals(modelDir.getAbsolutePath())) {
-                Log.i(TAG, "Already using model for lang=" + langCode + ", nothing to do");
-                return;
-            }
-        }
-
-        // ── Phase 2: initialise the Vosk Model object ─────────────────────────
-        // Also slow (reads model weights from disk). No lock held — old
-        // recogniser keeps running so the user sees no interruption yet.
-        // If this fails we return WITHOUT touching the running pipeline.
-        Model newModel;
-        try {
+            // Prepare both native objects before touching the active recognizer.
             newModel = new Model(modelDir.getAbsolutePath());
+            newRecognizer = new Recognizer(newModel, sampleRate);
+            synchronized (this) {
+                if (destroyed || !switchGate.isCurrent(generation)) return;
+
+                stopWorkerLocked();
+                model = newModel;
+                recognizer = newRecognizer;
+                newModel = null;
+                newRecognizer = null;
+                currentLang = langCode;
+                modelPath = modelDir.getAbsolutePath();
+                specialLanguageNotSpacedOut = NOSPACE_LANGS.contains(langCode);
+                lastSourceSentence = "";
+                lastResetTime = lastWordDetectedTime = System.currentTimeMillis();
+                lastResetWasFull = true;
+                cutPrefixLength = 0;
+                segStart = 0L;
+                segEnd = StreamAudioCapturer.chunkSizeMs;
+                wasFinalSeg = true;
+                start();
+                notifyLangChange(currentLang, modelPath);
+                Log.i(TAG, "Loaded model for language=" + langCode);
+            }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to create Vosk Model for " + langCode
-                    + " at " + modelDir.getAbsolutePath(), e);
-            notifyError(e);
-            return;  // old transcription is still running — do not kill it
-        }
-
-        synchronized (this) {
-            if (destroyed || generation != languageSwitchGeneration) {
-                try {
-                    newModel.close();
-                } catch (Exception closeError) {
-                    Log.w(TAG, "Failed to close stale Vosk model", closeError);
-                }
-                Log.i(TAG, "Ignoring stale language switch after model initialization: " + langCode);
-                return;
+            Log.e(TAG, "Language model switch failed: " + langCode, e);
+            notifySwitchFailure(langCode, generation, e);
+        } finally {
+            if (newRecognizer != null) {
+                try { newRecognizer.close(); } catch (Exception e) { Log.w(TAG, "Closing unused recognizer", e); }
             }
-        }
-
-        // ── Phase 3: atomic swap ───────────────────────────────────────────────
-        // stop() is synchronized and waits for the worker's current
-        // handleTexts() call to finish before shutting it down cleanly.
-        // After stop() returns the worker is gone and we own the pipeline.
-        stop();
-        synchronized (this) {
-            if (destroyed || generation != languageSwitchGeneration) {
-                try {
-                    newModel.close();
-                } catch (Exception closeError) {
-                    Log.w(TAG, "Failed to close stale Vosk model after stop", closeError);
-                }
-                return;
+            if (newModel != null) {
+                try { newModel.close(); } catch (Exception e) { Log.w(TAG, "Closing unused model", e); }
             }
-            notifyListener("", "new language detected: " + langCode);
-            lastNotified = "";
-            lastNotifiedUnModify = "";
-            currentLang = langCode;
-            modelPath = modelDir.getAbsolutePath();
-            model = newModel;
-            resetTranscriber(true);
-            if (recognizer == null) {
-                try {
-                    model.close();
-                } catch (Exception closeError) {
-                    Log.w(TAG, "Failed to close model after recognizer initialization failure", closeError);
-                }
-                model = null;
-                modelPath = "";
-                currentLang = "";
-                return;
-            }
-            Log.i(TAG, "Loaded model for language=" + langCode);
-            start();
-            notifyLangChange(currentLang, modelPath);
-        }
-    }
-    /**
-     * Switch language asynchronously.
-     * Every request is submitted to the single-thread executor. A newer request
-     * advances the generation, so older queued/running requests are discarded
-     * before they can swap an obsolete model into the live pipeline.
-     */
-    public void switchLanguageAsync(String langCode) {
-        synchronized (this) {
-            Log.i(TAG, "[switchLanguage] enter: langCode='" + langCode + "', currentLang='" + currentLang + "'");
-
-            if (destroyed || langCode == null || langCode.isEmpty()) {
-                Log.i(TAG, "Ignoring language switch request because transcriber is destroyed or input is invalid");
-                return;
-            }
-
-            if (!currentLang.isEmpty() && langCode.equals(currentLang)) {
-                Log.i(TAG, "Language unchanged: " + langCode);
-                return;
-            }
-
-            final long generation = ++languageSwitchGeneration;
-            if (switchExecutor == null || switchExecutor.isShutdown()) {
-                switchExecutor = Executors.newSingleThreadExecutor();
-            }
-
-            try {
-                switchExecutor.submit(() -> {
-                    try {
-                        switchLanguage(langCode, generation);
-                        synchronized (this) {
-                            if (!destroyed && generation == languageSwitchGeneration && model != null) {
-                                specialLanguageNotSpacedOut = NOSPACE_LANGS.contains(currentLang);
-                            }
-                        }
-                    } catch (RuntimeException e) {
-                        notifyError(e);
-                    }
-                });
-            } catch (RuntimeException e) {
-                notifyError(e);
+            synchronized (this) {
+                switchGate.complete(generation);
             }
         }
     }
 
+    /** Ignore duplicate pending requests; only a genuinely different language supersedes one. */
+    public synchronized void switchLanguageAsync(String langCode) {
+        if (destroyed) return;
+        final long generation = switchGate.request(langCode, currentLang);
+        if (generation == LanguageSwitchGate.IGNORE) return;
+        if (switchExecutor == null || switchExecutor.isShutdown()) {
+            switchExecutor = Executors.newSingleThreadExecutor();
+        }
+        try {
+            switchExecutor.submit(() -> switchLanguage(langCode, generation));
+        } catch (RuntimeException e) {
+            switchGate.complete(generation);
+            notifySwitchFailure(langCode, generation, e);
+        }
+    }
 
     /**
      * Starts worker thread.
@@ -403,24 +324,19 @@ public class VoskStreamTranscriber {
      * Stops transcription and releases resources.
      */
     public synchronized void stop() {
+        switchGate.cancel();
+        stopWorkerLocked();
+    }
+
+    /** Must hold this monitor. Old workers are invalidated before native resources are closed. */
+    private void stopWorkerLocked() {
         running.set(false);
         audioQueue.clear();
-        if (workerThread != null) {
-            workerThread.interrupt();
-            if (Thread.currentThread() != workerThread) {
-                try {
-                    workerThread.join(500);
-                } catch (InterruptedException e) {
-                    Log.w(TAG, "Interrupted while waiting for workerThread to finish", e);
-                    Thread.currentThread().interrupt();
-                }
-            } else {
-                Log.w(TAG, "Avoided join on self-thread");
-            }
-            workerThread = null;
-        }
+        Thread oldWorker = workerThread;
+        workerThread = null;
+        if (oldWorker != null) oldWorker.interrupt();
         if (speakerChange != null) {
-            speakerChange.reset(true);
+            try { speakerChange.reset(true); } catch (Exception e) { Log.w(TAG, "Speaker reset failed", e); }
         }
         lastNotified = "";
         lastNotifiedUnModify = "";
@@ -506,10 +422,11 @@ public class VoskStreamTranscriber {
     private void processLoop() {
         long update_current_text_length = System.currentTimeMillis();
         try {
-            while (running.get() && !Thread.currentThread().isInterrupted()) {
+            while (isCurrentWorker()) {
                 long now = System.currentTimeMillis();
                 if (lastWordDetectedTime > lastResetTime && now - lastWordDetectedTime >= MAX_SILENCE_MS) {
                     synchronized (this) {
+                        if (!isCurrentWorker()) break;
                         lastSourceSentence = "";
                         resetTranscriber(false);
                         Log.i(TAG, "Auto-reset after 3s of no new words and we detected word after the last reset");
@@ -518,14 +435,18 @@ public class VoskStreamTranscriber {
 
                 else if (!lastResetWasFull && now - lastWordDetectedTime >= MAX_SILENCE_MS * 2) {
                     synchronized (this) {
+                        if (!isCurrentWorker()) break;
                         resetTranscriber(true);
                         Log.i(TAG, "Reset after 6s of no new words and last reset wasnt full");
                     }
                 }
 
                 else if (now - lastResetTime >= MAX_RESET_INTERVAL) {
-                    resetTranscriber(true);
-                    Log.i(TAG, "Auto-reset after long run");
+                    synchronized (this) {
+                        if (!isCurrentWorker()) break;
+                        resetTranscriber(true);
+                        Log.i(TAG, "Auto-reset after long run");
+                    }
                 }
 
                 TaggedAudioChunk chunk;
@@ -536,35 +457,41 @@ public class VoskStreamTranscriber {
                     break;
                 } catch (Exception e) {
                     Log.e(TAG, "Error in transcription loop", e);
-                    running.set(false);
-                    notifyError(e);
+                    synchronized (this) {
+                        if (isCurrentWorker()) { running.set(false); notifyError(e); }
+                    }
                     break;
                 }
 
                 long captureToDequeueMs = CaptionDiagnostics.elapsedMs(chunk.getCapturedNanos());
 
-                if (lastResetTime<lastWordDetectedTime&&update_current_text_length<lastWordDetectedTime&&((chunk.getResetBefore() && !lastNotified.isEmpty() && countUnits(lastNotified)>cutPrefixLength+1) || countUnits(lastNotified)>(MainPipeline.MAX_SUBTITLES_WORDS-1))) {
-                    Log.i(TAG, "====================================================================================================");
-                    Log.i(TAG, "==================== 🔊 SPEAKER CHANGE DETECTED → Resetting recognizer ====================");
-                    Log.i(TAG, "====================================================================================================");
-                    Log.i(TAG, "==================== lastNotified: " + lastNotified + " ====================");
-
-                    if(!lastSourceSentence.equals(lastNotified)) {
-                        lastSourceSentence = joinTexts(lastSourceSentence, lastNotified);
+                synchronized (this) {
+                    if (!isCurrentWorker()) break;
+                    if (lastResetTime<lastWordDetectedTime&&update_current_text_length<lastWordDetectedTime&&((chunk.getResetBefore() && !lastNotified.isEmpty() && countUnits(lastNotified)>cutPrefixLength+1) || countUnits(lastNotified)>(MainPipeline.MAX_SUBTITLES_WORDS-1))) {
+                        Log.i(TAG, "====================================================================================================");
+                        Log.i(TAG, "==================== 🔊 SPEAKER CHANGE DETECTED → Resetting recognizer ====================");
+                        Log.i(TAG, "====================================================================================================");
+                        Log.i(TAG, "==================== lastNotified: " + lastNotified + " ====================");
+    
+                        if(!lastSourceSentence.equals(lastNotified)) {
+                            lastSourceSentence = joinTexts(lastSourceSentence, lastNotified);
+                        }
+                        // 2) count the words in lastNotified
+                        int count = countUnits(lastNotified);
+                        cutPrefixLength += count;
+                        update_current_text_length = System.currentTimeMillis();
+                        Log.i(TAG, "==================== lastSourceSentence: " + lastSourceSentence + " ====================");
+                        Log.i(TAG, "==================== cutPrefixLength: " + cutPrefixLength + " ====================");
+                        Log.i(TAG, "====================================================================================================");
                     }
-                    // 2) count the words in lastNotified
-                    int count = countUnits(lastNotified);
-                    cutPrefixLength += count;
-                    update_current_text_length = System.currentTimeMillis();
-                    Log.i(TAG, "==================== lastSourceSentence: " + lastSourceSentence + " ====================");
-                    Log.i(TAG, "==================== cutPrefixLength: " + cutPrefixLength + " ====================");
-                    Log.i(TAG, "====================================================================================================");
+
                 }
 
                 String result = "";
                 boolean isFinal = false;
                 long recognitionStart = System.nanoTime();
                 synchronized (lock) {
+                    if (!isCurrentWorker()) break;
                     if (recognizer == null) {
                         if (chunk.getDiagnostics() != null) chunk.getDiagnostics().unavailable(chunk.getShortAudio().length);
                         continue;
@@ -576,17 +503,20 @@ public class VoskStreamTranscriber {
                     chunk.getDiagnostics().recognized(captureToDequeueMs, CaptionDiagnostics.elapsedMs(recognitionStart));
                 }
                 synchronized (this) {
-                    if (!running.get() || destroyed) {
-                        continue;
-                    }
+                    if (!isCurrentWorker() || destroyed) break;
                     handleTexts(result, isFinal, chunk.getTime());
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "Transcription thread error", e);
-            running.set(false);
-            notifyError(e);
+            synchronized (this) {
+                if (isCurrentWorker()) { running.set(false); notifyError(e); }
+            }
         }
+    }
+
+    private boolean isCurrentWorker() {
+        return running.get() && Thread.currentThread() == workerThread && !Thread.currentThread().isInterrupted();
     }
     /**
      * Parses Vosk JSON and updates subtitles.
@@ -680,7 +610,15 @@ public class VoskStreamTranscriber {
      */
     private void notifyListener(String lastSentence, String currentText) {
         if (listener != null) {
-            mainHandler.post(() -> listener.onTranscriptionUpdate(lastSentence, currentText));
+            final Thread sourceWorker = workerThread;
+            mainHandler.post(() -> {
+                Listener target;
+                synchronized (this) {
+                    if (destroyed || !running.get() || workerThread != sourceWorker) return;
+                    target = listener;
+                }
+                if (target != null) target.onTranscriptionUpdate(lastSentence, currentText);
+            });
             lastNotified = currentText;
         }
     }
@@ -690,15 +628,41 @@ public class VoskStreamTranscriber {
      */
     private void notifyLangChange(String newLang, String Path) {
         if (listener != null) {
-            mainHandler.post(() -> listener.onModelChange(newLang, Path));
+            final Thread sourceWorker = workerThread;
+            mainHandler.post(() -> {
+                Listener target;
+                synchronized (this) {
+                    if (destroyed || !running.get() || workerThread != sourceWorker) return;
+                    target = listener;
+                }
+                if (target != null) target.onModelChange(newLang, Path);
+            });
         }
+    }
+    private void notifySwitchFailure(String language, long generation, Exception error) {
+        mainHandler.post(() -> {
+            Listener target;
+            synchronized (this) {
+                if (destroyed || !switchGate.isCurrent(generation)) return;
+                target = listener;
+            }
+            if (target != null) target.onModelSwitchFailed(language, error);
+        });
     }
     /**
      * Notifies error.
      */
     private void notifyError(Exception e) {
         if (listener != null) {
-            mainHandler.post(() -> listener.onError(e));
+            final Thread sourceWorker = workerThread;
+            mainHandler.post(() -> {
+                Listener target;
+                synchronized (this) {
+                    if (destroyed || workerThread != sourceWorker) return;
+                    target = listener;
+                }
+                if (target != null) target.onError(e);
+            });
         }
     }
     /**
@@ -706,7 +670,6 @@ public class VoskStreamTranscriber {
      */
     public synchronized void destroy() {
         destroyed = true;
-        ++languageSwitchGeneration;
         stop();
         if (speakerChange != null) {
             speakerChange.close();
@@ -820,5 +783,7 @@ public class VoskStreamTranscriber {
 
         /** Called after language model change */
         void onModelChange(String newLang, String modelPath);
+
+        void onModelSwitchFailed(String language, Exception error);
     }
 }

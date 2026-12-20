@@ -51,7 +51,7 @@ public class CaptionXActionTextView extends AppCompatTextView {
         refreshLanguageLabel();
     }
 
-    private void refreshLanguageLabel() {
+    void refreshLanguageLabel() {
         String action = String.valueOf(getTag());
         if (!"source".equals(action) && !"target".equals(action)) return;
         SharedPreferences prefs = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);

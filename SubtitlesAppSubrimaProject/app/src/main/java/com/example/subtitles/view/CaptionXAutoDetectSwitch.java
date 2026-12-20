@@ -33,16 +33,20 @@ public class CaptionXAutoDetectSwitch extends SwitchCompat {
             if (binding) return;
             SharedPreferences p = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             if (checked) {
-                p.edit().putString("pref_source_lang", "auto").apply();
+                String previous = p.getString("pref_source_lang", "en");
+                SharedPreferences.Editor editor = p.edit().putString("pref_source_lang", "auto");
+                if (!"auto".equals(previous)) editor.putString("pref_last_manual_source_lang", previous);
+                editor.apply();
             } else {
                 String current = p.getString("pref_source_lang", "auto");
                 if ("auto".equals(current)) {
-                    p.edit().putString("pref_source_lang", "en").apply();
-                    android.view.View source = getRootView().findViewById(com.example.subtitles.R.id.sourceLanguageButton);
-                    if (source instanceof CaptionXActionTextView) {
-                        ((CaptionXActionTextView) source).setText("English");
-                    }
+                    String previous = p.getString("pref_last_manual_source_lang", "en");
+                    p.edit().putString("pref_source_lang", previous).apply();
                 }
+            }
+            android.view.View source = getRootView().findViewById(com.example.subtitles.R.id.sourceLanguageButton);
+            if (source instanceof CaptionXActionTextView) {
+                ((CaptionXActionTextView) source).refreshLanguageLabel();
             }
         });
     }
