@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import androidx.annotation.RequiresApi;
+import com.example.subtitles.util.CaptionDiagnostics;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -101,6 +102,8 @@ public class StreamAudioCapturer {
             projection.registerCallback(new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
+                    CaptionDiagnostics.Session diagnostics = CaptionDiagnostics.current();
+                    if (diagnostics != null) diagnostics.captureStatus("Playback capture revoked by Android");
                     Log.e(TAG, "MediaProjection.onStop() called — projection permission revoked by system");
                     Log.e(TAG, "isCapturing=" + capturing.get());
                     Log.e(TAG, "stopedMidCapturing=" + stopedMidCapturing.get());
@@ -178,6 +181,8 @@ public class StreamAudioCapturer {
                 Thread newThread = new Thread(this::captureLoop, "AudioCaptureThread");
                 captureThread = newThread;
                 newThread.start();
+                CaptionDiagnostics.Session diagnostics = CaptionDiagnostics.current();
+                if (diagnostics != null) diagnostics.captureStatus("recording");
                 Log.i(TAG, "Audio capture started");
                 return true;
             } catch (SecurityException e) {
@@ -226,6 +231,8 @@ public class StreamAudioCapturer {
                     recorder = null;
                 }
             }
+            CaptionDiagnostics.Session diagnostics = CaptionDiagnostics.current();
+            if (diagnostics != null) diagnostics.captureStatus("Audio capture ended unexpectedly");
             Log.w(TAG, "Audio capture loop exited unexpectedly");
         }
     }

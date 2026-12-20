@@ -208,15 +208,8 @@ public class AssetUtils {
                     }
                 }
 
-                final String voskDisplayName = "Vosk English Model";
-                if (hasDefaultVoskModel(appContext)) {
-                    postProgress(mainHandler, callback, voskDisplayName, 100);
-                } else {
-                    postProgress(mainHandler, callback, voskDisplayName, 0);
-                    ensureDefaultVoskModel(appContext, percent ->
-                            postProgress(mainHandler, callback, voskDisplayName, percent));
-                    postProgress(mainHandler, callback, voskDisplayName, 100);
-                }
+                // Speech models are downloaded only for a requested language.
+                // Auto detection no longer needs English to be installed first.
 
                 mainHandler.post(callback::onSuccess);
             } catch (Exception e) {

@@ -259,6 +259,11 @@ public class VoskStreamTranscriber {
         }
     }
 
+    /** Invalidate an unwanted download without destroying a currently active recognizer. */
+    public synchronized void cancelPendingSwitch() {
+        switchGate.cancel();
+    }
+
     /** Ignore duplicate pending requests; only a genuinely different language supersedes one. */
     public synchronized void switchLanguageAsync(String langCode) {
         if (destroyed) return;

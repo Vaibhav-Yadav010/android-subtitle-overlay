@@ -4,6 +4,7 @@ import android.content.Context;
 import android.util.Log;
 
 import com.example.subtitles.util.AssetUtils;
+import com.example.subtitles.util.CaptionDiagnostics;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -155,16 +156,21 @@ public class SileroLanguageDetector implements AutoCloseable {
             System.arraycopy(circularBuffer, writePos, window, 0, tailLen);
             System.arraycopy(circularBuffer, 0, window, tailLen, writePos);
             final long token = generation;
+            final CaptionDiagnostics.Session diagnostics = CaptionDiagnostics.current();
             inferenceRunning = true;
             inferenceExecutor.execute(() -> {
                 String confirmed = "";
                 Prediction prediction = null;
+                boolean silent = isSilent(window);
                 try {
-                    if (!isSilent(window)) prediction = runDetectOnce(window);
+                    if (!silent) prediction = runDetectOnce(window);
                 } finally {
                     synchronized (bufferLock) {
                         inferenceRunning = false;
                         if (!closed && token == generation) {
+                            if (diagnostics != null) diagnostics.languageInference(
+                                    prediction == null ? null : prediction.language,
+                                    prediction == null ? 0f : prediction.confidence, silent);
                             confirmed = tracker.observe(prediction == null ? null : prediction.language,
                                     prediction == null ? 0f : prediction.confidence);
                         }

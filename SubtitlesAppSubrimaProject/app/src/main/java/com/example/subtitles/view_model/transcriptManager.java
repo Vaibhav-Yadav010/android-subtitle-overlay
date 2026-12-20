@@ -13,6 +13,7 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 
 import com.example.subtitles.model.audio.StreamAudioCapturer;
+import com.example.subtitles.util.CaptionDiagnostics;
 import com.example.subtitles.model.language.SileroLanguageDetector;
 import com.example.subtitles.model.transcription.core.TaggedAudioChunk;
 import com.example.subtitles.model.transcription.correction.transcriptSegment;
@@ -86,7 +87,6 @@ public class transcriptManager {
     private String failedLanguage = "";
     private long retryAfterMs;
     private volatile Listener listener;
-    private boolean captureStartPending = false;
 
     /**
      * Whisper-based transcription for large audio windows and optional correction
@@ -118,7 +118,7 @@ public class transcriptManager {
         // Initialize audio capture
         this.capturer = StreamAudioCapturer.getInstance(context, sampleRate);
 
-        this.srcLang = srcL;
+        this.srcLang = ""; // No native recognizer is loaded until a model is requested.
         // Initialize Vosk transcription engine
         this.transcriber = VoskStreamTranscriber.getInstance(context);
         // Initialize language identification detector
@@ -163,8 +163,8 @@ public class transcriptManager {
 
             @Override
             public void onCaptureBlockedDetected() {
-                // Audio capture is blocked by the system or app overlay
-                // Pipeline continues, but notify overlay if needed
+                CaptionDiagnostics.Session session = CaptionDiagnostics.current();
+                if (running.get() && session != null) session.captureStatus("Playback may block audio capture");
             }
         });
 
@@ -202,7 +202,6 @@ public class transcriptManager {
             @Override
             public void onError(Exception e) {
                 if (!running.get()) return;
-                captureStartPending = false;
                 running.set(false);
                 ++languageModeEpoch;
                 if (lidDetector != null) lidDetector.stop();
@@ -222,18 +221,7 @@ public class transcriptManager {
                 if (listener != null && (statusSrcLangDetected ? newLang.equals(autoConfirmedLang) : newLang.equals(configuredSource))) {
                     listener.onModelTranscriptChange(newLang);
                 }
-                if (captureStartPending) {
-                    captureStartPending = false;
-                    boolean started = capturer.start();
-                    if (!started) {
-                        running.set(false);
-                        transcriber.stop();
-                        Log.w(TAG, "Audio capture failed to start after Vosk became ready");
-                        notifyError("Audio capture failed to start");
-                        return;
-                    }
-                    Log.i(TAG, "Audio capture started after Vosk became ready");
-                }
+
 
             }
 
@@ -242,11 +230,7 @@ public class transcriptManager {
                 if (!running.get()) return;
                 failedLanguage = language;
                 retryAfterMs = SystemClock.elapsedRealtime() + 15000L;
-                if (captureStartPending) {
-                    captureStartPending = false;
-                    running.set(false);
-                    notifyError("Unable to load speech model " + language + ": " + error.getMessage());
-                } else if (listener != null) {
+                if (listener != null) {
                     listener.onLanguageStatus("Could not load speech model: " + language
                             + (statusSrcLangDetected ? " — will retry" : " — choose a language or restart"));
                 }
@@ -354,14 +338,14 @@ public class transcriptManager {
         } catch (java.io.IOException e) {
             Log.e(TAG, "Unable to read supported speech models", e);
             autoConfirmedLang = "";
-            transcriber.switchLanguageAsync(srcLang);
+            transcriber.cancelPendingSwitch();
             if (listener != null) listener.onLanguageStatus("Unable to read speech model list");
             return;
         }
         if (!speechSupported || !TranslateLanguage.getAllLanguages().contains(mapped)) {
             if (!autoConfirmedLang.isEmpty() || changedDetection) {
                 autoConfirmedLang = "";
-                transcriber.switchLanguageAsync(srcLang);
+                transcriber.cancelPendingSwitch();
                 if (listener != null) listener.onLanguageStatus("Unsupported spoken language: " + detected);
             }
             return;
@@ -408,12 +392,12 @@ public class transcriptManager {
             if (statusSrcLangDetected) {
                 if (lidDetector == null && listener != null) listener.onLanguageStatus("Auto detection unavailable — select a source language");
                 else if (listener != null) listener.onLanguageStatus("Detecting language…");
-                // Start with a resident/default model, but suppress its captions until detection confirms it.
-                transcriber.switchLanguageAsync(srcLang.isEmpty() ? "en" : srcLang);
+                // Listen first, without guessing a model or forcing an English download.
+                transcriber.cancelPendingSwitch();
             } else {
                 if (listener != null) listener.onLanguageChange(tempSrc);
                 transcriber.switchLanguageAsync(tempSrc);
-                if (!captureStartPending && tempSrc.equals(srcLang) && listener != null) listener.onModelTranscriptChange(srcLang);
+                if (tempSrc.equals(srcLang) && listener != null) listener.onModelTranscriptChange(srcLang);
             }
         }
         // Reset history and counters
@@ -449,9 +433,18 @@ public class transcriptManager {
             Log.i(TAG, "Already running");
             return false;
         }
-        captureStartPending = true;
         configuredSource = "";
+        srcLang = "";
         setParmeters();
+        // Capture is independent of recognition. Auto mode needs real audio before
+        // it can request a language model; manual mode can load in parallel.
+        if (!capturer.start()) {
+            CaptionDiagnostics.Session session = CaptionDiagnostics.current();
+            if (session != null) session.captureStatus("Audio capture failed to start");
+            stop();
+            notifyError("Audio capture failed to start — check playback capture permission");
+            return false;
+        }
         return true;
     }
     /**
@@ -460,15 +453,12 @@ public class transcriptManager {
     public synchronized void stop() {
         running.set(false);
         ++languageModeEpoch;
-        captureStartPending = false;
         configuredSource = "";
         autoConfirmedLang = "";
         if (lidDetector != null) lidDetector.stop();
         capturer.stop(false);
         transcriber.stop();
-        if (srcLang.isEmpty()) {
-            srcLang = "en";
-        }
+        srcLang = "";
 
         if (whisperCorrection) {
             resetVoskHistory = false;

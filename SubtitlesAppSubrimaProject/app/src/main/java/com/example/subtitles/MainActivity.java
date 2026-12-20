@@ -660,7 +660,6 @@ public class MainActivity extends AppCompatActivity {
         }
 
         try {
-            pipeline.start();
             pipeline.setListener(new MainPipeline.Listener() {
                 @Override
                 public void onLanguageDetected(String lang) {
@@ -684,6 +683,11 @@ public class MainActivity extends AppCompatActivity {
                     Log.e("MainActivity", "Pipeline error: " + e);
                 }
             });
+            if (!pipeline.start()) {
+                running = false;
+                refreshDiagnostics();
+                Toast.makeText(this, "Captioning did not start — check diagnostics", Toast.LENGTH_LONG).show();
+            }
 
         } catch (Exception e) {
             Toast.makeText(this, "Failed to start transcription", Toast.LENGTH_SHORT).show();

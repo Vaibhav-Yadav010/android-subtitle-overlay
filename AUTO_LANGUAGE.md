@@ -33,3 +33,16 @@ is replaced.
 This is a correctness experiment, not a verified improvement in word error rate
 or a promise of 1.5-second end-to-end latency. The existing model list is finite,
 and first-time model downloads require connectivity.
+
+## Follow-up: capture-first startup and signal diagnostics
+
+The capture session now starts before the speech model is ready; auto mode
+requests the model only after confirmed language detection. Initial setup
+no longer downloads an English speech model unnecessarily; manual language
+selection also downloads only its selected model. The startup phase may
+discard audio while no recognizer is loaded, which the diagnostics count.
+
+The report includes capture status, aggregate PCM RMS/peak/near-silent share,
+and classifier observations, failures and confidence. Non-silent audio
+is not necessarily speech. No PCM audio is retained by these measurements.
+The classifier still uses its original confidence threshold and timing.

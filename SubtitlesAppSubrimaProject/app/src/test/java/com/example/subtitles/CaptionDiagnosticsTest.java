@@ -32,6 +32,20 @@ public class CaptionDiagnosticsTest {
         assertTrue(report.contains("stopped"));
     }
 
+    @Test public void reportsAudioSignalAndLanguageInferenceSeparately() {
+        CaptionDiagnostics.Session session = CaptionDiagnostics.begin();
+        session.capturedPcm(new short[] {0, 0, 0, 0});
+        session.capturedPcm(new short[] {1000, -1000, 1000, -1000});
+        session.captureStatus("recording");
+        session.languageInference(null, 0, true);
+        session.languageInference(null, 0, false);
+        session.languageInference("es", 0.75f, false);
+        String report = session.report();
+        assertTrue(report.contains("Capture status: recording"));
+        assertTrue(report.contains("peak 1000 / 32768; near-silent 50%"));
+        assertTrue(report.contains("3 windows; 1 near-silent; 1 failed; latest es (75.0%)"));
+    }
+
     @Test public void newSessionDoesNotInheritOldCountersOrText() {
         CaptionDiagnostics.Session old = CaptionDiagnostics.begin();
         old.captured(4000);

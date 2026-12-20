@@ -43,7 +43,7 @@ public class TaggedAudioChunk {
         this.trueGroundTime = time;
         this.capturedNanos = System.nanoTime();
         this.diagnostics = CaptionDiagnostics.current();
-        if (diagnostics != null) diagnostics.captured(audio.length);
+        if (diagnostics != null) diagnostics.capturedPcm(audio);
     }
 
     // ================================================================

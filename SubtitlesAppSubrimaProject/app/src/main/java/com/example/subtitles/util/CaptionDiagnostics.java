@@ -35,6 +35,12 @@ public final class CaptionDiagnostics {
         private long durationMs = -1;
         private long capturedChunks, capturedSamples, queueDrops, droppedSamples;
         private long unavailableChunks, unavailableSamples, recognizedChunks;
+        private long measuredSamples, nearSilentSamples, squaredSamples;
+        private int peakSample;
+        private long lidWindows, lidSilent, lidFailed;
+        private String lidCandidate = "none";
+        private float lidConfidence;
+        private String captureStatus = "waiting for audio";
         private long transcriptUpdates, translationSubmitted, translationReplaced;
         private long translationCompleted, translationFailed;
         private final Timing captureToDequeue = new Timing();
@@ -55,6 +61,49 @@ public final class CaptionDiagnostics {
         public synchronized void captured(int samples) {
             capturedChunks++;
             capturedSamples += Math.max(0, samples);
+        }
+
+        /** Measure only aggregate PCM levels; no audio data is retained. */
+        public synchronized void capturedPcm(short[] pcm) {
+            captured(pcm.length);
+            if (pcm.length == 0) return;
+            long squares = 0;
+            int peak = 0;
+            for (short sample : pcm) {
+                int value = sample;
+                squares += (long) value * value;
+                peak = Math.max(peak, Math.abs(value));
+            }
+            measuredSamples += pcm.length;
+            squaredSamples += squares;
+            peakSample = Math.max(peakSample, peak);
+            if (Math.sqrt((double) squares / pcm.length) < 32.768) nearSilentSamples += pcm.length;
+        }
+
+        public synchronized void captureStatus(String status) { captureStatus = tail(status); }
+
+        public synchronized void languageInference(String candidate, float confidence, boolean silent) {
+            lidWindows++;
+            if (silent) {
+                lidSilent++;
+                lidCandidate = "near-silent input";
+                lidConfidence = 0f;
+            } else if (candidate == null || candidate.isEmpty() || !Float.isFinite(confidence)) {
+                lidFailed++;
+                lidCandidate = "inference failed";
+                lidConfidence = 0f;
+            } else {
+                lidCandidate = tail(candidate);
+                lidConfidence = confidence;
+            }
+        }
+
+        private String signalSummary() {
+            if (measuredSamples == 0) return "n/a";
+            double rms = Math.sqrt((double) squaredSamples / measuredSamples);
+            return String.format(Locale.US, "%.1f dBFS RMS; peak %d / 32768; near-silent %d%%",
+                    20 * Math.log10(Math.max(rms / 32768.0, 1e-6)),
+                    peakSample, 100 * nearSilentSamples / measuredSamples);
         }
 
         public synchronized void queueDrop(int samples) {
@@ -113,6 +162,9 @@ public final class CaptionDiagnostics {
                     "Detected language: %s; ready language: %s\n" +
                     "Language status: %s\n" +
                     "Captured: %d chunks / %d ms audio\n" +
+                    "Capture status: %s\n" +
+                    "PCM signal: %s\n" +
+                    "Language inference: %d windows; %d near-silent; %d failed; latest %s (%.1f%%)\n" +
                     "Queue overflow: %d chunks / %d ms audio lost\n" +
                     "Recognizer unavailable: %d chunks / %d ms audio\n" +
                     "Recognized: %d chunks\n" +
@@ -126,7 +178,9 @@ public final class CaptionDiagnostics {
                     "Latest source:\n%s\n\nLast translation input:\n%s\n\nLast translation result:\n%s",
                     durationMs < 0 ? "running" : "stopped", elapsed / 1000,
                     detectedLanguage, activeLanguage, languageStatus,
-                    capturedChunks, audioMs(capturedSamples), queueDrops, audioMs(droppedSamples),
+                    capturedChunks, audioMs(capturedSamples), captureStatus, signalSummary(),
+                    lidWindows, lidSilent, lidFailed, lidCandidate, lidConfidence * 100f,
+                    queueDrops, audioMs(droppedSamples),
                     unavailableChunks, audioMs(unavailableSamples), recognizedChunks,
                     captureToDequeue.describe(), recognition.describe(), transcriptUpdates,
                     translationSubmitted, translationReplaced, translationCompleted, translationFailed,

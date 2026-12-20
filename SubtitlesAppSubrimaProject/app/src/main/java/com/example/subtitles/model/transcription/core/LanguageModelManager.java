@@ -74,16 +74,11 @@ public class LanguageModelManager {
             Log.e(TAG, "Unable to create models directory: " + baseDir.getAbsolutePath());
         }
 
-        try {
-            File enDir = AssetUtils.ensureDefaultVoskModel(context);
-            if (isValidModelDir(enDir)) {
-                cache.put("en", enDir);
-                Log.i(TAG, "Default English model loaded into cache");
-            } else {
-                Log.w(TAG, "Default English model directory was empty or missing!");
-            }
-        } catch (IOException e) {
-            Log.e(TAG, "Failed to initialize default English model", e);
+        // Model metadata must be safe to inspect on the UI thread. Only reuse
+        // an already installed English model; downloads happen in loadModel().
+        File enDir = AssetUtils.getDefaultVoskModelDir(context);
+        if (AssetUtils.hasDefaultVoskModel(context)) {
+            cache.put("en", enDir);
         }
 
         ModelAsset asset = ModelAsset.getInstance(context);
