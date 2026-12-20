@@ -1,5 +1,7 @@
 package com.example.subtitles.view.overlay;
 
+import com.example.subtitles.util.CaptionDiagnostics;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -50,6 +52,8 @@ public class SubtitleOverlayService extends Service {
     private boolean waitingTochange = false;
     private long lastUpdateTime = 0L;
     private String pendingText;
+    private long diagnosticsPendingNanos;
+    private CaptionDiagnostics.Session diagnosticsPendingSession;
     private final Runnable applyRunnable = this::applyPendingSubtitle;
     private boolean overlayVisible = false;
     private int screenHeight;
@@ -106,6 +110,8 @@ public class SubtitleOverlayService extends Service {
         long delay;
         synchronized (this) {
             pendingText = text;
+            diagnosticsPendingNanos = System.nanoTime();
+            diagnosticsPendingSession = CaptionDiagnostics.current();
             if (waitingTochange) return;
             waitingTochange = true;
             delay = Math.max(0, MINTIMESTAY + lastUpdateTime - System.currentTimeMillis());
@@ -115,16 +121,22 @@ public class SubtitleOverlayService extends Service {
 
     private void applyPendingSubtitle() {
         String text;
+        long requestedNanos;
+        CaptionDiagnostics.Session diagnostics;
         synchronized (this) {
             waitingTochange = false;
             if (pendingText == null) return;
             lastUpdateTime = System.currentTimeMillis();
             text = pendingText;
+            requestedNanos = diagnosticsPendingNanos;
+            diagnostics = diagnosticsPendingSession;
+            diagnosticsPendingSession = null;
         }
         boolean rtl = isRTL(text);
         String wrapped = (rtl ? RLE : LRE) + text + PDF;
         try {
             overlayText.setText(wrapped);
+            if (diagnostics != null) diagnostics.overlayApplied(CaptionDiagnostics.elapsedMs(requestedNanos));
         } catch (IllegalArgumentException e) {
             Log.w(TAG, "Tried to update overlay after the view was detached", e);
         }
@@ -133,6 +145,7 @@ public class SubtitleOverlayService extends Service {
     private void resetState() {
         synchronized (this) {
             pendingText = null;
+            diagnosticsPendingSession = null;
             waitingTochange = false;
         }
     }

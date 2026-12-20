@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.ImageButton;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.app.ActivityCompat;
@@ -30,6 +31,7 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.example.subtitles.model.audio.AudioCaptureService;
 import com.example.subtitles.util.AssetUtils;
+import com.example.subtitles.util.CaptionDiagnostics;
 import com.example.subtitles.view.overlay.FloatingToggleButtonService;
 import com.example.subtitles.view.overlay.SubtitleOverlayService;
 import com.example.subtitles.view_model.MainPipeline;
@@ -163,6 +165,8 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        findViewById(R.id.refreshDiagnostics).setOnClickListener(v -> refreshDiagnostics());
+        refreshDiagnostics();
         // Initialize UI components
         mainButton = findViewById(R.id.toggleMainButton);
         mainButton.setEnabled(false);
@@ -542,9 +546,15 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void refreshDiagnostics() {
+        TextView report = findViewById(R.id.diagnosticsReport);
+        if (report != null) report.setText(CaptionDiagnostics.report());
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        refreshDiagnostics();
         logUiState("onResume:entered");
         if(pipeline!=null) {
             pipeline.setParmeters();
@@ -691,6 +701,7 @@ public class MainActivity extends AppCompatActivity {
         if (pipeline == null) return;
         try {
             pipeline.stop();
+            runOnUiThread(this::refreshDiagnostics);
         } catch (Exception e) {
             Toast.makeText(this, "Error stopping transcription", Toast.LENGTH_SHORT).show();
             Log.e("MainActivity", "stopTranscription error", e);

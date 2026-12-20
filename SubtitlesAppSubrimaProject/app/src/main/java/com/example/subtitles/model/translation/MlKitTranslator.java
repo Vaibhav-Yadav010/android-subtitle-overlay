@@ -1,5 +1,7 @@
 package com.example.subtitles.model.translation;
 
+import com.example.subtitles.util.CaptionDiagnostics;
+
 import android.content.Context;
 import android.util.Log;
 
@@ -66,11 +68,26 @@ public class MlKitTranslator implements AutoCloseable {
         final String lastSourceSentence;
         final String text;
         final TranslationCallback callback;
+        final CaptionDiagnostics.Session diagnostics;
+        final long submittedNanos;
 
         PendingTranslation(String lastSourceSentence, String text, TranslationCallback callback) {
             this.lastSourceSentence = lastSourceSentence;
             this.text = text;
             this.callback = callback;
+            diagnostics = CaptionDiagnostics.current();
+            submittedNanos = System.nanoTime();
+            if (diagnostics != null) diagnostics.translationSubmitted();
+        }
+
+        void onResult(String full, String translated) {
+            if (diagnostics != null) diagnostics.translated(CaptionDiagnostics.elapsedMs(submittedNanos), text, translated);
+            callback.onResult(full, translated);
+        }
+
+        void onError(TranslationException e) {
+            if (diagnostics != null) diagnostics.translationFailed(CaptionDiagnostics.elapsedMs(submittedNanos));
+            callback.onError(e);
         }
     }
 
@@ -323,6 +340,9 @@ public class MlKitTranslator implements AutoCloseable {
      */
     public void translate(String lastSourceSentence, @NonNull String text, @NonNull TranslationCallback callback) {
         synchronized (translationQueueLock) {
+            if (pendingTranslation != null && pendingTranslation.diagnostics != null) {
+                pendingTranslation.diagnostics.translationReplaced();
+            }
             pendingTranslation = new PendingTranslation(lastSourceSentence, text, callback);
             if (translationInFlight) {
                 return;
@@ -347,7 +367,7 @@ public class MlKitTranslator implements AutoCloseable {
         final int myId = requestCounter.incrementAndGet();
         try {
             if (!isReady()) {
-                request.callback.onError(new TranslationException.NotReady());
+                request.onError(new TranslationException.NotReady());
                 finishTranslation();
                 return;
             }
@@ -364,13 +384,13 @@ public class MlKitTranslator implements AutoCloseable {
                 directTranslator.translate(input)
                         .addOnSuccessListener(res -> {
                             if (requestCounter.get() == myId) {
-                                request.callback.onResult(res, res);
+                                request.onResult(res, res);
                             }
                             finishTranslation();
                         })
                         .addOnFailureListener(e -> {
                             if (requestCounter.get() == myId) {
-                                request.callback.onError(new TranslationException.ServiceError(e));
+                                request.onError(new TranslationException.ServiceError(e));
                             }
                             finishTranslation();
                         });
@@ -383,19 +403,19 @@ public class MlKitTranslator implements AutoCloseable {
                             }
 
                             if (TranslateLanguage.ENGLISH.equals(safeLanguage(targetLang))) {
-                                request.callback.onResult(interRes, interRes);
+                                request.onResult(interRes, interRes);
                                 finishTranslation();
                             } else {
                                 directTranslator.translate(interRes)
                                         .addOnSuccessListener(finalRes -> {
                                             if (requestCounter.get() == myId) {
-                                                request.callback.onResult(finalRes, finalRes);
+                                                request.onResult(finalRes, finalRes);
                                             }
                                             finishTranslation();
                                         })
                                         .addOnFailureListener(e2 -> {
                                             if (requestCounter.get() == myId) {
-                                                request.callback.onError(new TranslationException.ServiceError(e2));
+                                                request.onError(new TranslationException.ServiceError(e2));
                                             }
                                             finishTranslation();
                                         });
@@ -403,14 +423,14 @@ public class MlKitTranslator implements AutoCloseable {
                         })
                         .addOnFailureListener(e -> {
                             if (requestCounter.get() == myId) {
-                                request.callback.onError(new TranslationException.ServiceError(e));
+                                request.onError(new TranslationException.ServiceError(e));
                             }
                             finishTranslation();
                         });
             }
         } catch (Exception ex) {
             Log.e(TAG, "Unexpected error in translate()", ex);
-            request.callback.onError(new TranslationException.ServiceError(ex));
+            request.onError(new TranslationException.ServiceError(ex));
             finishTranslation();
         }
     }

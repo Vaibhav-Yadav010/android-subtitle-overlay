@@ -12,6 +12,7 @@ import androidx.annotation.RequiresApi;
 
 import com.example.subtitles.model.transcription.correction.transcriptSegment;
 import com.example.subtitles.model.translation.MlKitTranslator;
+import com.example.subtitles.util.CaptionDiagnostics;
 import com.example.subtitles.view.overlay.SubtitleOverlayService;
 
 import org.json.JSONException;
@@ -45,6 +46,7 @@ public class MainPipeline {
     private String subtitleLang = "en";
     private boolean subtitlesServiceReady = false;
     private boolean translatorNeedsResume = false;
+    private CaptionDiagnostics.Session diagnostics;
 
     private String pendingTranslationSentence = "";
     private String pendingTranslationText = "";
@@ -108,6 +110,7 @@ public class MainPipeline {
                 handler.removeCallbacks(resetRunnable);
                 transcript.setLength(0);
                 transcript.append(fullText);
+                if (started.get() && diagnostics != null && !fullText.isEmpty()) diagnostics.transcript(fullText);
 
                 if (listener != null) {
                     listener.onTranscriptionUpdate(lastSourceSentence + "\n|||||||\n" + fullText);
@@ -318,12 +321,14 @@ public class MainPipeline {
             return false;
         }
         started.set(true);
+        diagnostics = CaptionDiagnostics.begin();
         boolean translatorReconfigured = false;
         try {
             translatorReconfigured = setParmeters();
             boolean transcriberStarted = transcriber.start();
             if (!transcriberStarted) {
                 started.set(false);
+                diagnostics.finish();
                 Log.w(TAG, "Audio/transcription pipeline failed to start");
                 return false;
             }
@@ -356,6 +361,7 @@ public class MainPipeline {
             Log.e(TAG, "Pipeline start failed", e);
             try { transcriber.stop(); } catch (Exception cleanupError) { Log.w(TAG, "Failed to clean up transcriber after start failure", cleanupError); }
             started.set(false);
+            diagnostics.finish();
             subtitlesServiceReady = false;
             handler.removeCallbacks(resetRunnable);
             handler.removeCallbacks(translationRetryRunnable);
@@ -378,6 +384,7 @@ public class MainPipeline {
         translatorNeedsResume = true;
         if (srcLang.isEmpty()) srcLang = "en";
         started.set(false);
+        if (diagnostics != null) diagnostics.finish();
     }
 
     public synchronized void destroy() {

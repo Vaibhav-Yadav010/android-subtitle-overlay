@@ -1,5 +1,7 @@
 package com.example.subtitles.model.transcription.core;
 
+import com.example.subtitles.util.CaptionDiagnostics;
+
 /**
  * ================================================================
  * TaggedAudioChunk
@@ -22,6 +24,8 @@ public class TaggedAudioChunk {
 
     /** True ground timestamp for this chunk (e.g., system or stream time) */
     private final long trueGroundTime;
+    private final long capturedNanos;
+    private final CaptionDiagnostics.Session diagnostics;
 
     // ================================================================
     // Constructor
@@ -37,6 +41,9 @@ public class TaggedAudioChunk {
         this.audio = audio;
         this.voskResetBefore = false;
         this.trueGroundTime = time;
+        this.capturedNanos = System.nanoTime();
+        this.diagnostics = CaptionDiagnostics.current();
+        if (diagnostics != null) diagnostics.captured(audio.length);
     }
 
     // ================================================================
@@ -72,6 +79,10 @@ public class TaggedAudioChunk {
     // ================================================================
 
     /** Returns the ground-truth timestamp of this chunk */
+    public long getCapturedNanos() { return capturedNanos; }
+
+    public CaptionDiagnostics.Session getDiagnostics() { return diagnostics; }
+
     public long getTime() {
         return trueGroundTime;
     }

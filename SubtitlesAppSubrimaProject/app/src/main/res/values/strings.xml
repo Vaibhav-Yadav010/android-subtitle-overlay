@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">CaptionX</string>
+    <string name="app_name">CaptionX Diagnostics</string>
     <string name="settings_title">CaptionX Settings</string>
     <string name="title">CaptionX</string>
     <string name="power">Start or stop captions</string>

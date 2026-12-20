@@ -6,6 +6,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import com.example.subtitles.model.audio.StreamAudioCapturer;
+import com.example.subtitles.util.CaptionDiagnostics;
 import com.example.subtitles.model.speaker.SpeakerChangeDetector;
 import com.example.subtitles.model.transcription.core.TaggedAudioChunk;
 import com.example.subtitles.model.transcription.correction.transcriptSegment;
@@ -377,14 +378,22 @@ public class VoskStreamTranscriber {
      */
     public void acceptAudio(TaggedAudioChunk chunk) {
         synchronized (this) {
-            if (!running.get() || recognizer == null || destroyed) return;
+            if (!running.get() || recognizer == null || destroyed) {
+                if (chunk.getDiagnostics() != null) chunk.getDiagnostics().unavailable(chunk.getShortAudio().length);
+                return;
+            }
 
             // Speaker-change ONNX inference is intentionally disabled in the real-time audio path.
             // It performs a synchronous 1-second model inference every 250 ms and can block audio delivery.
             // Audio is kept flowing directly into the Vosk queue for low-latency transcription.
             if (!audioQueue.offer(chunk)) {
-                audioQueue.poll();
-                audioQueue.offer(chunk);
+                TaggedAudioChunk discarded = audioQueue.poll();
+                if (discarded != null && discarded.getDiagnostics() != null) {
+                    discarded.getDiagnostics().queueDrop(discarded.getShortAudio().length);
+                }
+                if (!audioQueue.offer(chunk) && chunk.getDiagnostics() != null) {
+                    chunk.getDiagnostics().queueDrop(chunk.getShortAudio().length);
+                }
             }
         }
     }
@@ -532,6 +541,8 @@ public class VoskStreamTranscriber {
                     break;
                 }
 
+                long captureToDequeueMs = CaptionDiagnostics.elapsedMs(chunk.getCapturedNanos());
+
                 if (lastResetTime<lastWordDetectedTime&&update_current_text_length<lastWordDetectedTime&&((chunk.getResetBefore() && !lastNotified.isEmpty() && countUnits(lastNotified)>cutPrefixLength+1) || countUnits(lastNotified)>(MainPipeline.MAX_SUBTITLES_WORDS-1))) {
                     Log.i(TAG, "====================================================================================================");
                     Log.i(TAG, "==================== 🔊 SPEAKER CHANGE DETECTED → Resetting recognizer ====================");
@@ -552,10 +563,17 @@ public class VoskStreamTranscriber {
 
                 String result = "";
                 boolean isFinal = false;
+                long recognitionStart = System.nanoTime();
                 synchronized (lock) {
-                    if (recognizer == null) continue;
+                    if (recognizer == null) {
+                        if (chunk.getDiagnostics() != null) chunk.getDiagnostics().unavailable(chunk.getShortAudio().length);
+                        continue;
+                    }
                     isFinal = recognizer.acceptWaveForm(chunk.getShortAudio(), chunk.getShortAudio().length);
                     result = isFinal ? recognizer.getResult() : recognizer.getPartialResult();
+                }
+                if (chunk.getDiagnostics() != null) {
+                    chunk.getDiagnostics().recognized(captureToDequeueMs, CaptionDiagnostics.elapsedMs(recognitionStart));
                 }
                 synchronized (this) {
                     if (!running.get() || destroyed) {

@@ -50,7 +50,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="Understand every conversation"
+                    android:text="Experimental diagnostics build"
                     android:textColor="#66577B"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -473,6 +473,48 @@
                     android:layout_height="wrap_content"
                     android:contentDescription="Auto-detect source language" />
             </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_captionx_card"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Session diagnostics"
+                android:textColor="#25104D"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Play a clip, stop captions, then refresh. Measurements and recent text stay in memory until the next session."
+                android:textColor="#756A80"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/refreshDiagnostics"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Refresh report" />
+
+            <TextView
+                android:id="@+id/diagnosticsReport"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="#25104D"
+                android:textIsSelectable="true"
+                android:textSize="13sp"
+                android:lineSpacingExtra="3dp" />
         </LinearLayout>
 
         <LinearLayout
