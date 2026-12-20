@@ -348,8 +348,17 @@ public class transcriptManager {
         boolean changedDetection = !detected.equals(lastDetectedLanguage);
         lastDetectedLanguage = detected;
         if (changedDetection && listener != null) listener.onLanguageDetected(detected);
-        if (!LanguageModelManager.getInstance(context).isLanguageSupported(mapped)
-                || !TranslateLanguage.getAllLanguages().contains(mapped)) {
+        final boolean speechSupported;
+        try {
+            speechSupported = LanguageModelManager.getInstance(context).isLanguageSupported(mapped);
+        } catch (java.io.IOException e) {
+            Log.e(TAG, "Unable to read supported speech models", e);
+            autoConfirmedLang = "";
+            transcriber.switchLanguageAsync(srcLang);
+            if (listener != null) listener.onLanguageStatus("Unable to read speech model list");
+            return;
+        }
+        if (!speechSupported || !TranslateLanguage.getAllLanguages().contains(mapped)) {
             if (!autoConfirmedLang.isEmpty() || changedDetection) {
                 autoConfirmedLang = "";
                 transcriber.switchLanguageAsync(srcLang);
